@@ -28,11 +28,13 @@ pub struct Published {
 
 pub type Shared = Arc<Mutex<Published>>;
 
-/// Per runner: when this agent last started it, and until when it is held.
+/// Per runner: when this agent last started it, until when it is held, and
+/// since when it has been idle with nobody wanting it, in one go.
 #[derive(Default)]
 pub struct Memory {
     started: HashMap<String, Instant>,
     held: HashMap<String, Instant>,
+    idle_since: HashMap<String, Instant>,
 }
 
 pub fn run(config: &Config, me: &Host, mut runners: Box<dyn Runners>) -> Result<(), String> {
@@ -56,6 +58,7 @@ pub fn run(config: &Config, me: &Host, mut runners: Box<dyn Runners>) -> Result<
         tiny_http::Server::http(listen).map_err(|e| format!("cannot listen on {listen}: {e}"))?;
     eprintln!("{}: serving status on {listen}", me.name);
     let poll = Duration::from_secs(config.poll);
+    let stop_after_idle = Duration::from_secs(config.stop_after_idle_secs);
     // Older than this, the loop is stuck and the states may be wrong.
     let stale = poll * 3 + Duration::from_secs(60);
     let server = {
@@ -79,6 +82,7 @@ pub fn run(config: &Config, me: &Host, mut runners: Box<dyn Runners>) -> Result<
             runners.as_mut(),
             &mut memory,
             Instant::now(),
+            stop_after_idle,
         );
         let mut p = shared.lock().unwrap_or_else(|e| e.into_inner());
         p.status.runners = ours;
@@ -89,7 +93,10 @@ pub fn run(config: &Config, me: &Host, mut runners: Box<dyn Runners>) -> Result<
 }
 
 /// One pass over this host's runners, in order, so that starting runner-X-1
-/// is seen when deciding about runner-X-2 in the same pass. Returns their states.
+/// is seen when deciding about runner-X-2 in the same pass. An unwanted idle
+/// runner is stopped only once it has been idle and unwanted for
+/// `stop_after_idle` in one go, counted from its start too, and its state is
+/// read once more just before the signal. Returns their states.
 pub fn tick(
     me: &Host,
     order: &[String],
@@ -97,6 +104,7 @@ pub fn tick(
     runners: &mut dyn Runners,
     memory: &mut Memory,
     now: Instant,
+    stop_after_idle: Duration,
 ) -> BTreeMap<String, State> {
     let mut ours = BTreeMap::new();
     for n in 1..=me.runners {
@@ -118,19 +126,43 @@ pub fn tick(
             memory.held.remove(&r);
         }
         let wanted = stages::wanted(order, states, &r);
+        // The stop wait runs only while the runner is idle and nobody wants
+        // it; any check that finds otherwise starts the wait again.
+        if state == State::Idle && !wanted {
+            memory.idle_since.entry(r.clone()).or_insert(now);
+        } else {
+            memory.idle_since.remove(&r);
+        }
         let result = match stages::action(wanted, state) {
             Action::Start => runners.start(&r).map(|()| {
                 memory.started.insert(r.clone(), now);
+                // A runner started now is idle from now on, so the wait is
+                // counted from its start too: one that comes up unwanted is
+                // not stopped seconds later with a job on its way.
+                memory.idle_since.insert(r.clone(), now);
                 state = State::Idle;
                 "started"
             }),
-            // Check again: a job may have arrived since.
-            Action::Stop if runners.state(&r) != State::Idle => Ok(""),
-            Action::Stop => runners.stop(&r).map(|()| {
-                memory.started.remove(&r);
-                state = State::Stopped;
-                "stopped"
-            }),
+            // A job can reach a runner the moment it comes up: hold the stop
+            // until the whole wait has passed, then read the state once more
+            // just before the signal.
+            Action::Stop => {
+                let since = memory.idle_since.get(&r).copied().unwrap_or(now);
+                if now.duration_since(since) < stop_after_idle {
+                    Ok("")
+                } else {
+                    memory.idle_since.remove(&r);
+                    runners.stop_if_idle(&r).map(|stopped| {
+                        if stopped {
+                            memory.started.remove(&r);
+                            state = State::Stopped;
+                            "stopped"
+                        } else {
+                            ""
+                        }
+                    })
+                }
+            }
             Action::Leave => Ok(""),
         };
         match result {
@@ -238,6 +270,10 @@ mod tests {
     use super::*;
     use crate::config::Kind;
 
+    /// The default stop wait, as in the fleet file.
+    const WAIT_SECS: u64 = 180;
+    const WAIT: Duration = Duration::from_secs(WAIT_SECS);
+
     struct Fake(HashMap<String, State>, Vec<String>);
 
     impl Runners for Fake {
@@ -246,10 +282,12 @@ mod tests {
         }
         fn start(&mut self, r: &str) -> Result<(), String> {
             self.1.push(format!("start {r}"));
+            self.0.insert(r.to_string(), State::Idle);
             Ok(())
         }
         fn stop(&mut self, r: &str) -> Result<(), String> {
             self.1.push(format!("stop {r}"));
+            self.0.insert(r.to_string(), State::Stopped);
             Ok(())
         }
     }
@@ -259,6 +297,11 @@ mod tests {
             list.iter().map(|(r, s)| (r.to_string(), *s)).collect(),
             vec![],
         )
+    }
+
+    /// The states of another host's runners, as the loop would fetch them.
+    fn before(runner: &str, state: State) -> HashMap<String, State> {
+        HashMap::from([(runner.to_string(), state)])
     }
 
     fn host(name: &str, runners: u32) -> Host {
@@ -287,15 +330,30 @@ mod tests {
         let hosts = [host("A", 2), host("B", 2)];
         let order = stages::order(&hosts);
         let mut f = fake(&[("runner-B-1", State::Stopped), ("runner-B-2", State::Idle)]);
-        // A-1 busy: B-1 starts. It is idle now, so B-2 is not wanted and stops.
-        let mut states = HashMap::from([("runner-A-1".to_string(), State::Busy)]);
+        // A-1 busy: B-1 starts. It is idle now, so B-2 is not wanted: it
+        // waits out the whole stop wait before it is stopped.
+        let mut memory = Memory::default();
+        let t0 = Instant::now();
         let ours = tick(
             &hosts[1],
             &order,
-            &mut states,
+            &mut before("runner-A-1", State::Busy),
             &mut f,
-            &mut Memory::default(),
-            Instant::now(),
+            &mut memory,
+            t0,
+            WAIT,
+        );
+        assert_eq!(f.1, ["start runner-B-1"]);
+        assert_eq!(ours["runner-B-1"], State::Idle);
+        assert_eq!(ours["runner-B-2"], State::Idle);
+        let ours = tick(
+            &hosts[1],
+            &order,
+            &mut before("runner-A-1", State::Busy),
+            &mut f,
+            &mut memory,
+            t0 + WAIT,
+            WAIT,
         );
         assert_eq!(f.1, ["start runner-B-1", "stop runner-B-2"]);
         assert_eq!(ours["runner-B-1"], State::Idle);
@@ -325,6 +383,7 @@ mod tests {
             &mut Broken,
             &mut Memory::default(),
             Instant::now(),
+            WAIT,
         );
         assert_eq!(ours["runner-B-1"], State::Down);
     }
@@ -346,10 +405,12 @@ mod tests {
             &mut f,
             &mut memory,
             t0,
+            WAIT,
         );
         assert_eq!(ours["runner-A-1"], State::Idle);
         assert_eq!(f.1, ["start runner-A-1"]);
         // Ten seconds later it has exited again.
+        f.0.insert("runner-A-1".into(), State::Stopped);
         let t1 = t0 + Duration::from_secs(10);
         let ours = tick(
             &hosts[0],
@@ -358,9 +419,21 @@ mod tests {
             &mut f,
             &mut memory,
             t1,
+            WAIT,
         );
         assert_eq!(ours["runner-A-1"], State::Down);
         assert_eq!(f.1, ["start runner-A-1", "start runner-A-2"]);
+        // During the hold A-2 covers for A-1: it is wanted, so the idle
+        // seed from its start is dropped and the wait restarts later.
+        tick(
+            &hosts[0],
+            &order,
+            &mut HashMap::new(),
+            &mut f,
+            &mut memory,
+            t1 + HOLD / 2,
+            WAIT,
+        );
         // After the hold it is tried again.
         let t2 = t1 + HOLD + Duration::from_secs(1);
         f.1.clear();
@@ -372,17 +445,31 @@ mod tests {
             &mut f,
             &mut memory,
             t2,
+            WAIT,
+        );
+        assert_eq!(f.1, ["start runner-A-1"]);
+        // A-2 was found unwanted at t2 and waits out the whole stop wait.
+        tick(
+            &hosts[0],
+            &order,
+            &mut HashMap::new(),
+            &mut f,
+            &mut memory,
+            t2 + WAIT,
+            WAIT,
         );
         assert_eq!(f.1, ["start runner-A-1", "stop runner-A-2"]);
     }
 
     #[test]
     fn does_not_stop_a_runner_that_took_a_job_since_the_first_look() {
+        // Idle for the loop's own read, in both passes; busy for the late
+        // read the stop makes just before it would send the signal.
         struct Racy(u32, Vec<String>);
         impl Runners for Racy {
             fn state(&mut self, _: &str) -> State {
                 self.0 += 1;
-                if self.0 == 1 {
+                if self.0 <= 2 {
                     State::Idle
                 } else {
                     State::Busy
@@ -397,18 +484,196 @@ mod tests {
             }
         }
         let hosts = [host("A", 1), host("B", 1)];
-        let mut states = HashMap::from([("runner-A-1".to_string(), State::Idle)]);
         let mut racy = Racy(0, vec![]);
+        let mut memory = Memory::default();
+        let t0 = Instant::now();
         let ours = tick(
             &hosts[1],
             &stages::order(&hosts),
-            &mut states,
+            &mut before("runner-A-1", State::Idle),
             &mut racy,
-            &mut Memory::default(),
-            Instant::now(),
+            &mut memory,
+            t0,
+            WAIT,
         );
         assert!(racy.1.is_empty());
         assert_eq!(ours["runner-B-1"], State::Idle);
+        // The wait is over; the stop reads once more and finds the job.
+        let ours = tick(
+            &hosts[1],
+            &stages::order(&hosts),
+            &mut before("runner-A-1", State::Idle),
+            &mut racy,
+            &mut memory,
+            t0 + WAIT,
+            WAIT,
+        );
+        assert!(racy.1.is_empty());
+        assert_eq!(ours["runner-B-1"], State::Idle);
+    }
+
+    #[test]
+    fn an_unwanted_idle_runner_is_stopped_only_after_the_whole_wait() {
+        // A-1 idle: B-1 is not wanted from the first check on.
+        let hosts = [host("A", 1), host("B", 1)];
+        let order = stages::order(&hosts);
+        let mut f = fake(&[("runner-B-1", State::Idle)]);
+        let mut memory = Memory::default();
+        let t0 = Instant::now();
+        for secs in [0, 1, WAIT_SECS - 1] {
+            let ours = tick(
+                &hosts[1],
+                &order,
+                &mut before("runner-A-1", State::Idle),
+                &mut f,
+                &mut memory,
+                t0 + Duration::from_secs(secs),
+                WAIT,
+            );
+            assert_eq!(ours["runner-B-1"], State::Idle, "no stop after {secs}s");
+            assert_eq!(f.1, Vec::<String>::new(), "no stop after {secs}s");
+        }
+        let ours = tick(
+            &hosts[1],
+            &order,
+            &mut before("runner-A-1", State::Idle),
+            &mut f,
+            &mut memory,
+            t0 + WAIT,
+            WAIT,
+        );
+        assert_eq!(f.1, ["stop runner-B-1"]);
+        assert_eq!(ours["runner-B-1"], State::Stopped);
+    }
+
+    #[test]
+    fn a_break_during_the_wait_starts_it_again() {
+        let hosts = [host("A", 1), host("B", 1)];
+        let order = stages::order(&hosts);
+        let mut f = fake(&[("runner-B-1", State::Idle)]);
+        let mut memory = Memory::default();
+        let t0 = Instant::now();
+        // The wait runs from t0 while A-1 sits idle.
+        tick(
+            &hosts[1],
+            &order,
+            &mut before("runner-A-1", State::Idle),
+            &mut f,
+            &mut memory,
+            t0,
+            WAIT,
+        );
+        // Halfway through, A-1 takes a job: B-1 is wanted again, a break.
+        tick(
+            &hosts[1],
+            &order,
+            &mut before("runner-A-1", State::Busy),
+            &mut f,
+            &mut memory,
+            t0 + Duration::from_secs(100),
+            WAIT,
+        );
+        // A-1 goes idle again: the wait restarts here, at 120 s.
+        tick(
+            &hosts[1],
+            &order,
+            &mut before("runner-A-1", State::Idle),
+            &mut f,
+            &mut memory,
+            t0 + Duration::from_secs(120),
+            WAIT,
+        );
+        // Halfway through that, a job reaches B-1 itself: another break.
+        f.0.insert("runner-B-1".to_string(), State::Busy);
+        tick(
+            &hosts[1],
+            &order,
+            &mut before("runner-A-1", State::Idle),
+            &mut f,
+            &mut memory,
+            t0 + Duration::from_secs(150),
+            WAIT,
+        );
+        f.0.insert("runner-B-1".to_string(), State::Idle);
+        tick(
+            &hosts[1],
+            &order,
+            &mut before("runner-A-1", State::Idle),
+            &mut f,
+            &mut memory,
+            t0 + Duration::from_secs(160),
+            WAIT,
+        );
+        assert_eq!(f.1, Vec::<String>::new());
+        // 140 s into the restarted wait: not yet.
+        tick(
+            &hosts[1],
+            &order,
+            &mut before("runner-A-1", State::Idle),
+            &mut f,
+            &mut memory,
+            t0 + Duration::from_secs(300),
+            WAIT,
+        );
+        assert_eq!(f.1, Vec::<String>::new());
+        // 181 s into it: now the wait is whole.
+        tick(
+            &hosts[1],
+            &order,
+            &mut before("runner-A-1", State::Idle),
+            &mut f,
+            &mut memory,
+            t0 + Duration::from_secs(341),
+            WAIT,
+        );
+        assert_eq!(f.1, ["stop runner-B-1"]);
+    }
+
+    #[test]
+    fn the_wait_counts_from_the_start_of_a_runner_that_never_ran_a_job() {
+        // B-1 starts wanted at t0 (A-1 is busy), so it is idle from its
+        // start. When A-1 goes idle the wait is counted from t0, not from
+        // the first check that found it unwanted.
+        let hosts = [host("A", 1), host("B", 1)];
+        let order = stages::order(&hosts);
+        let mut f = fake(&[("runner-B-1", State::Stopped)]);
+        let mut memory = Memory::default();
+        let t0 = Instant::now();
+        let ours = tick(
+            &hosts[1],
+            &order,
+            &mut before("runner-A-1", State::Busy),
+            &mut f,
+            &mut memory,
+            t0,
+            WAIT,
+        );
+        assert_eq!(ours["runner-B-1"], State::Idle);
+        // 10 s in, A-1 goes idle: B-1 is unwanted but has been idle since t0.
+        for secs in [10, WAIT_SECS - 1] {
+            let ours = tick(
+                &hosts[1],
+                &order,
+                &mut before("runner-A-1", State::Idle),
+                &mut f,
+                &mut memory,
+                t0 + Duration::from_secs(secs),
+                WAIT,
+            );
+            assert_eq!(ours["runner-B-1"], State::Idle, "no stop after {secs}s");
+        }
+        assert_eq!(f.1, ["start runner-B-1"]);
+        // Whole, counted from the start: it stops at t0 + 180 s.
+        tick(
+            &hosts[1],
+            &order,
+            &mut before("runner-A-1", State::Idle),
+            &mut f,
+            &mut memory,
+            t0 + WAIT,
+            WAIT,
+        );
+        assert_eq!(f.1, ["start runner-B-1", "stop runner-B-1"]);
     }
 
     #[test]

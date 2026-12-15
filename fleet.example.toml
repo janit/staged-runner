@@ -7,6 +7,8 @@
 # Optional, for every host:
 # listen = "0.0.0.0:7391"   # where each host serves its runners' states
 # poll = 10                 # seconds between checks
+# stop_after_idle_secs = 180 # an unwanted idle runner is stopped only after
+#                           # this many seconds (default 3 minutes)
 
 [[host]]
 name = "fast"                       # its runners are runner-fast-1, runner-fast-2, ...

@@ -40,7 +40,12 @@ so a host's runners are all busy before the next host's first runner starts.
 hosts before it for their runners' states, then for each of its own runners:
 
 - **starts** it when every runner before it is busy or down;
-- **stops** it when it is idle and some runner before it is idle or stopped;
+- **stops** it only after it has been idle, with some runner before it idle
+  or stopped, for `stop_after_idle_secs` in one go (default 3 minutes; the
+  wait is counted from the runner's start too, so a runner that comes up
+  unwanted is not stopped seconds later). Just before the stop its state is
+  read once more, and a runner that has turned busy, is gone or cannot be
+  read is left alone;
 - leaves a busy runner alone until its job is done.
 
 The first runner always runs. A host that does not answer counts as busy, so
@@ -96,6 +101,7 @@ One file, the same on every host, at `/etc/staged-runner.toml` (or pass
 | --- | --- | --- |
 | `listen` | top level | Address the status endpoint binds to. Default `0.0.0.0:7391`. |
 | `poll` | top level | Seconds between checks. Default `10`. |
+| `stop_after_idle_secs` | top level | Seconds an idle runner nobody wants must stay that way, without a break and counting from its start too, before it is stopped. Default `180` (3 minutes). |
 | `name` | `[[host]]` | The host's name; its runners are `runner-<name>-<n>`. Letters, digits, `-`, `_`, `.`; unique ignoring case. |
 | `endpoint` | `[[host]]` | URL the other hosts reach it at, `http://address:port`. |
 | `listen` | `[[host]]` | Optional: this host's bind address, overriding the top level. |
@@ -215,10 +221,14 @@ running.
 
 ## Limits
 
-- A job can reach a runner in the moment before it is stopped. The runner
-  then ends its session and the job fails or waits for another runner; re-run
-  it. This is rare: a runner is checked for a job once more just before it
-  is stopped.
+- A job can reach a runner between the state read just before the stop and
+  the signal itself. What is left of that gap is the late read and the
+  signal: two `docker` calls for a Docker runner, one process scan for a
+  native one — usually well under a second. The runner ends its session on
+  INT, so a job landing in the window is lost or waits for another runner;
+  re-run it. This is rare: the stop also waits until the runner has been
+  idle and unwanted for the whole `stop_after_idle_secs` (default 3
+  minutes, counted from its start too).
 - A tail runner that is rarely needed can sit stopped for weeks. GitHub
   removes runners that stay offline for 14 days; register it again if that
   happens.
