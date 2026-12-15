@@ -13,6 +13,10 @@ pub struct Config {
     /// Seconds between checks.
     #[serde(default = "default_poll")]
     pub poll: u64,
+    /// Seconds an idle runner nobody wants must stay that way, without a
+    /// break and counting from its start too, before it is stopped.
+    #[serde(default = "default_stop_after_idle_secs")]
+    pub stop_after_idle_secs: u64,
     #[serde(rename = "host", default)]
     pub hosts: Vec<Host>,
 }
@@ -50,6 +54,10 @@ fn default_poll() -> u64 {
     10
 }
 
+fn default_stop_after_idle_secs() -> u64 {
+    180
+}
+
 pub fn runner_name(host: &str, n: u32) -> String {
     format!("runner-{host}-{n}")
 }
@@ -72,6 +80,9 @@ impl Config {
         }
         if self.poll == 0 {
             return Err("poll must be at least 1".into());
+        }
+        if self.stop_after_idle_secs == 0 {
+            return Err("stop_after_idle_secs must be at least 1".into());
         }
         let mut seen = HashSet::new();
         for h in &self.hosts {
@@ -158,6 +169,10 @@ mod tests {
         let c = Config::parse(FLEET).unwrap();
         assert_eq!(c.listen, "0.0.0.0:7391");
         assert_eq!(c.poll, 10);
+        // 3 minutes, the default stop wait.
+        assert_eq!(c.stop_after_idle_secs, 180);
+        let c = Config::parse(&format!("stop_after_idle_secs = 45\n{FLEET}")).unwrap();
+        assert_eq!(c.stop_after_idle_secs, 45);
         assert_eq!(c.hosts.len(), 2);
         assert_eq!(c.hosts[1].kind, Kind::Native);
         assert_eq!(c.host("B").unwrap().runners, 1);
@@ -185,6 +200,7 @@ mod tests {
             ),
             (&FLEET.replace("root = \"/opt/runners\"", ""), "needs root"),
             (&FLEET.replace("\"A\"", "\"a b\""), "use letters"),
+            (&format!("stop_after_idle_secs = 0\n{FLEET}"), "at least 1"),
             (&FLEET.replace("http://a", "https://a"), "address:port"),
             (
                 &FLEET.replace("kind = \"docker\"", "kind = \"vm\""),
